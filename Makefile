@@ -16,7 +16,11 @@ OPTFLAGS = -O3 -march=native -flto
 STCFLAGS += $(OPTFLAGS)
 STLDFLAGS += -lpcre2-32 $(OPTFLAGS) -s
 
-all: st
+all: st stc
+
+# tiny daemon client; static if the libc allows it
+stc: stc.c
+	$(CC) -Os -s -static -o $@ stc.c || $(CC) -Os -s -o $@ stc.c
 
 config.h:
 	cp config.def.h config.h
@@ -36,23 +40,23 @@ st: $(OBJ)
 	$(CC) $(STCFLAGS) -o $@ $(OBJ) $(STLDFLAGS)
 
 clean:
-	rm -f st $(OBJ) $(PROJECT)*.tar.gz
+	rm -f st stc $(OBJ) $(PROJECT)*.tar.gz
 
 dist: clean
 	mkdir -p $(DISTNAME)
 	cp -R FAQ LEGACY TODO LICENSE Makefile README README.md\
 		keyboardselect.txt xresources-example st-copyout st.desktop\
-		config.mk config.def.h st.info st.1 arg.h st.h win.h st.c x.c\
+		config.mk config.def.h st.info st.1 arg.h st.h win.h st.c x.c stc.c\
 		hb.* sixel.* sixel_hls.* patch\
 		$(DISTNAME)
 	tar -cf - $(DISTNAME) | gzip > $(DISTNAME).tar.gz
 	rm -rf $(DISTNAME)
 
-install: st
+install: st stc
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
-	cp -f st $(DESTDIR)$(PREFIX)/bin
+	cp -f st stc $(DESTDIR)$(PREFIX)/bin
 	cp -f st-copyout $(DESTDIR)$(PREFIX)/bin
-	chmod 755 $(DESTDIR)$(PREFIX)/bin/st
+	chmod 755 $(DESTDIR)$(PREFIX)/bin/st $(DESTDIR)$(PREFIX)/bin/stc
 	chmod 755 $(DESTDIR)$(PREFIX)/bin/st-copyout
 	mkdir -p $(DESTDIR)$(MANPREFIX)/man1
 	sed "s/VERSION/$(VERSION)/g" < st.1 > $(DESTDIR)$(MANPREFIX)/man1/st.1
@@ -65,7 +69,7 @@ install: st
 	@echo Please see the README file regarding the terminfo entry of st.
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/st
+	rm -f $(DESTDIR)$(PREFIX)/bin/st $(DESTDIR)$(PREFIX)/bin/stc
 	rm -f $(DESTDIR)$(PREFIX)/bin/st-copyout
 	rm -f $(DESTDIR)$(MANPREFIX)/man1/st.1
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/st.desktop # desktop-entry patch

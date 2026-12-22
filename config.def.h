@@ -899,3 +899,9 @@ ResourcePref resources[] = {
 		{ "scrollbackindicator",           INTEGER, &scrollbackindicator },
 		{ "scrollbacklines",               INTEGER, &scrollbacklines },
 };
+
+/*
+ * 1: clearing the screen (the clear command, Ctrl+L) also erases the
+ * scrollback, instead of pushing the old screen into it. 0: old behaviour.
+ */
+#define CLEAR_WIPES_SCROLLBACK 1

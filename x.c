@@ -13,6 +13,7 @@
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
 #include <X11/XKBlib.h>
+#include <poll.h>
 #include <Imlib2.h>
 
 char *argv0;
@@ -48,6 +49,12 @@ char *font2_xresources[FONT2_XRESOURCES_SIZE];
 
 /* config.h for applying patches and the configuration. */
 #include "config.h"
+
+/* for config.h files that predate the option */
+#ifndef CLEAR_WIPES_SCROLLBACK
+#define CLEAR_WIPES_SCROLLBACK 1
+#endif
+int clearwipesscrollback = CLEAR_WIPES_SCROLLBACK;
 
 #if !DISABLE_LIGATURES
 #include "hb.h"
@@ -3010,6 +3017,71 @@ cmessage(XEvent *e)
 	}
 }
 
+/* load the glyphs a first prompt needs, so mapping does not wait on them */
+static void
+xprewarmglyphs(void)
+{
+	XftFont *f[] = { dc.font.match, dc.bfont.match, dc.ifont.match, dc.ibfont.match };
+	FT_UInt g[95];
+	int i, c;
+
+	for (i = 0; i < (int)LEN(f); i++) {
+		for (c = 0; c < (int)LEN(g); c++)
+			g[c] = XftCharIndex(xw.dpy, f[i], ' ' + c);
+		XftFontLoadGlyphs(xw.dpy, f[i], FcTrue, g, LEN(g));
+	}
+}
+
+/*
+ * Do the slow work while still hidden: glyphs, and the shell with its rc files
+ * (started in $HOME). Then service it until the daemon sends an activation.
+ * Returns the tty fd, or -1 if no shell was started. ST_PREWARM_SHELL=0 opts out.
+ */
+static int
+xprewarm(void)
+{
+	const char *home = getenv("HOME"), *opt = getenv("ST_PREWARM_SHELL");
+	struct pollfd p[3];
+	int ttyfd = -1;
+
+	signal(SIGPIPE, SIG_DFL);	/* the daemon's SIG_IGN survives exec */
+	signal(SIGCHLD, SIG_DFL);
+	xprewarmglyphs();
+	if ((!opt || strcmp(opt, "0")) && home && chdir(home) == 0) {
+		setenv("PWD", home, 1);
+		ttyfd = ttynew(opt_line, shell, opt_io, opt_cmd);
+		cresize(win.w, win.h);
+	}
+	instaspawn_keepwarm();
+	XSync(xw.dpy, False);
+
+	p[0].fd = instaspawn_fd();
+	p[1].fd = XConnectionNumber(xw.dpy);
+	p[2].fd = ttyfd;
+	p[0].events = p[1].events = p[2].events = POLLIN;
+	if (instaspawn_worker_ready() < 0)
+		exit(0);
+	for (;;) {
+		int n = poll(p, 3, INSTASPAWN_KEEPWARM_MS);
+
+		if (n < 0 && errno != EINTR)
+			exit(0);
+		if (n == 0) {
+			instaspawn_keepwarm();
+			XSync(xw.dpy, False);
+			continue;
+		}
+		if (p[0].revents)
+			return ttyfd;
+		if (p[1].revents & (POLLHUP | POLLERR))
+			exit(0);
+		if (p[1].revents)
+			XPending(xw.dpy);	/* queued for the mapping loop */
+		if (p[2].revents)
+			ttyread();
+	}
+}
+
 void
 run(void)
 {
@@ -3022,9 +3094,16 @@ run(void)
 	double timeout, cursortimeout, scrolltimeout, vbelltimeout;
 
 	/* A daemon worker stays hidden until it receives an activation. */
+	ttyfd = -1;
 	if (instaspawn_worker_mode) {
+		ttyfd = xprewarm();
 		if (instaspawn_worker_activate() < 0)
 			exit(0);
+		/* the early shell is only right if its directory was asked for */
+		if (ttyfd >= 0 && !instaspawn_cwd_is(getenv("HOME"))) {
+			ttyprewarm_discard();
+			ttyfd = -1;
+		}
 		XMapRaised(xw.dpy, xw.win);
 		XFlush(xw.dpy);
 	}
@@ -3044,7 +3123,8 @@ run(void)
 		}
 	} while (ev.type != MapNotify);
 
-	ttyfd = ttynew(opt_line, shell, opt_io, opt_cmd);
+	if (ttyfd < 0)
+		ttyfd = ttynew(opt_line, shell, opt_io, opt_cmd);
 	cresize(w, h);
 
 	lastscroll = (struct timespec){0};

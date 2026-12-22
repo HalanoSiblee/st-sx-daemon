@@ -2203,6 +2203,19 @@ csihandle(void)
 				deletehyperlinks(0);
 				break;
 			}
+			if (clearwipesscrollback) {
+				/* really clear: no screen saved to history, history dropped */
+				kscrolldown(&((Arg){ .i = term.scr }));
+				term.scr = 0;
+				term.histf = 0;
+				term.histi = -1;
+				tclearregion(0, 0, term.col-1, term.row-1, 1);
+				tdeleteimages();
+				deletehyperlinks(0);
+				deletehyperlinks(1);
+				tfulldirt();
+				break;
+			}
 			/* vte does this:
 			tscrollup(0, term.row-1, term.row, SCROLL_SAVEHIST); */
 			/* alacritty does this: */

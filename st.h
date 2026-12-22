@@ -398,6 +398,7 @@ void drawboxes(int, int, int, int, XftColor *, XftColor *, const XftGlyphFontSpe
 #endif // XFT_VERSION
 
 /* config.h globals */
+extern int clearwipesscrollback;
 extern char *utmp;
 extern char *scroll;
 extern char *stty_args;

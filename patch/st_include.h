@@ -8,3 +8,4 @@
 #include "osc7.h"
 #include "osc8_st.h"
 #include "scrollback.h"
+void ttyprewarm_discard(void);

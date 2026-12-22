@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -26,7 +27,7 @@
 #endif
 
 #ifndef INSTASPAWN_POOL_SIZE
-#define INSTASPAWN_POOL_SIZE 1
+#define INSTASPAWN_POOL_SIZE 2
 #endif
 
 #define ISP_MAGIC 0x53544950u /* "STIP" */
@@ -34,6 +35,11 @@
 #define ISP_BACKLOG 8
 #define ISP_READ_TIMEOUT 1500
 #define ISP_START_TIMEOUT 10000
+#define ISP_MAX_FAILURES 5
+
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22	/* Linux 5.14 */
+#endif
 
 enum isp_type {
 	ISP_READY = 1,
@@ -66,6 +72,8 @@ struct isp_worker {
 int instaspawn_worker_mode;
 static int instaspawn_worker_fd = -1;
 static volatile sig_atomic_t isp_running = 1;
+static int isp_failures;	/* workers in a row that died before ready */
+int madvise(void *, size_t, int);	/* hidden by _XOPEN_SOURCE */
 
 static int
 isp_writeall(int fd, const void *buf, size_t len)
@@ -154,7 +162,7 @@ isp_connect(void)
 
 	if (isp_socket_path(path, sizeof path) < 0)
 		return -1;
-	if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0)
+	if ((fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
 		return -1;
 	memset(&addr, 0, sizeof addr);
 	addr.sun_family = AF_UNIX;
@@ -177,6 +185,8 @@ isp_client_request(uint32_t type, const char *cwd, struct isp_reply *reply)
 		return -1;
 	if ((fd = isp_connect()) < 0)
 		return -1;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){ .tv_sec = 3 },
+	           sizeof(struct timeval));
 	msg.magic = ISP_MAGIC;
 	msg.type = type;
 	msg.len = len;
@@ -214,6 +224,51 @@ instaspawn_worker_init(int fd)
 	instaspawn_worker_mode = 1;
 }
 
+int
+instaspawn_fd(void)
+{
+	return instaspawn_worker_fd;
+}
+
+/* Is the current directory (set by activation) the given one? */
+int
+instaspawn_cwd_is(const char *dir)
+{
+	struct stat a, b;
+
+	return dir && !stat(dir, &a) && !stat(".", &b) &&
+	       a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+/*
+ * Fault back any page that was swapped out or dropped while idle. mlockall
+ * is tried first; it usually needs a raised RLIMIT_MEMLOCK.
+ */
+void
+instaspawn_keepwarm(void)
+{
+	unsigned long start, end;
+	char line[PATH_MAX + 128], perm[5];
+	FILE *f;
+
+	if (!(f = fopen("/proc/self/maps", "re")))
+		return;
+	while (fgets(line, sizeof line, f)) {
+		if (sscanf(line, "%lx-%lx %4s", &start, &end, perm) == 3 &&
+		    perm[0] == 'r' && !strstr(line, "[v"))
+			madvise((void *)start, end - start, MADV_POPULATE_READ);
+	}
+	fclose(f);
+}
+
+int
+instaspawn_worker_ready(void)
+{
+	struct isp_msg msg = { ISP_MAGIC, ISP_READY, 0 };
+
+	return isp_writeall(instaspawn_worker_fd, &msg, sizeof msg);
+}
+
 /* Called by x.c immediately before the hidden worker maps its window. */
 int
 instaspawn_worker_activate(void)
@@ -223,11 +278,6 @@ instaspawn_worker_activate(void)
 
 	if (instaspawn_worker_fd < 0)
 		return -1;
-	msg.magic = ISP_MAGIC;
-	msg.type = ISP_READY;
-	msg.len = 0;
-	if (isp_writeall(instaspawn_worker_fd, &msg, sizeof msg) < 0)
-		goto fail;
 	if (isp_readall(instaspawn_worker_fd, &msg, sizeof msg) < 0)
 		goto fail;
 	if (msg.magic != ISP_MAGIC || msg.type != ISP_ACTIVATE ||
@@ -259,8 +309,8 @@ instaspawn_worker_activate(void)
 	close(instaspawn_worker_fd);
 	instaspawn_worker_fd = -1;
 	instaspawn_worker_mode = 0;
-	/* The daemon ignores SIGCHLD/SIGPIPE; restore normal terminal semantics. */
-	signal(SIGCHLD, SIG_DFL);
+	munlockall();
+	/* SIGCHLD was reset before ttynew(); resetting it here would drop st's handler. */
 	signal(SIGPIPE, SIG_DFL);
 	return 0;
 fail:
@@ -312,12 +362,12 @@ isp_bind_socket(const char *path)
 	struct stat st;
 	int fd;
 
-	if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0)
+	if ((fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
 		return -1;
 	memset(&addr, 0, sizeof addr);
 	addr.sun_family = AF_UNIX;
 	strncpy(addr.sun_path, path, sizeof addr.sun_path - 1);
-	umask(077);
+	mode_t oldmask = umask(077);
 	if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
 		int active;
 		if (errno != EADDRINUSE) {
@@ -342,6 +392,7 @@ isp_bind_socket(const char *path)
 			return -1;
 		}
 	}
+	umask(oldmask);
 	if (chmod(path, 0600) < 0 || listen(fd, ISP_BACKLOG) < 0) {
 		close(fd);
 		unlink(path);
@@ -378,7 +429,7 @@ isp_start_worker(const char *exe, struct isp_worker workers[])
 
 	if ((slot = isp_worker_slot(workers)) < 0)
 		return -1;
-	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0)
 		return -1;
 	pid = fork();
 	if (pid < 0) {
@@ -400,6 +451,8 @@ isp_start_worker(const char *exe, struct isp_worker workers[])
 		_exit(127);
 	}
 	close(sv[1]);
+	setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){ .tv_sec = 1 },
+	           sizeof(struct timeval));
 	workers[slot].pid = pid;
 	workers[slot].fd = sv[0];
 	workers[slot].ready = 0;
@@ -409,6 +462,8 @@ isp_start_worker(const char *exe, struct isp_worker workers[])
 static void
 isp_remove_worker(struct isp_worker *worker)
 {
+	if (worker->fd >= 0 && !worker->ready && ++isp_failures >= ISP_MAX_FAILURES)
+		isp_running = 0;
 	if (worker->fd >= 0)
 		close(worker->fd);
 	worker->fd = -1;
@@ -419,7 +474,7 @@ isp_remove_worker(struct isp_worker *worker)
 static void
 isp_fill_pool(const char *exe, struct isp_worker workers[])
 {
-	while (isp_worker_count(workers, 0) < INSTASPAWN_POOL_SIZE) {
+	while (isp_running && isp_worker_count(workers, 0) < INSTASPAWN_POOL_SIZE) {
 		if (isp_start_worker(exe, workers) < 0)
 			break;
 	}
@@ -459,6 +514,8 @@ isp_spawn_normal(const char *exe, const char *cwd)
 	if (pid < 0)
 		return -1;
 	if (pid == 0) {
+		signal(SIGPIPE, SIG_DFL);
+		signal(SIGCHLD, SIG_DFL);
 		execl(exe, exe, "-d", cwd, (char *)NULL);
 		_exit(127);
 	}
@@ -475,6 +532,7 @@ isp_handle_client(int listener, const char *exe, struct isp_worker workers[])
 
 	if ((client = accept(listener, NULL, NULL)) < 0)
 		return;
+	fcntl(client, F_SETFD, FD_CLOEXEC);
 	pfd.fd = client;
 	pfd.events = POLLIN;
 	pfd.revents = 0;
@@ -546,6 +604,7 @@ isp_mark_worker_ready(struct isp_worker *worker)
 		return;
 	}
 	worker->ready = 1;
+	isp_failures = 0;
 }
 
 static void
@@ -636,10 +695,15 @@ isp_daemon_loop(const char *exe, int statusfd)
 			slotmap[n - 1] = i;
 			n++;
 		}
-		if (poll(pfds, n, -1) < 0) {
+		int events = poll(pfds, n, INSTASPAWN_KEEPWARM_MS);
+		if (events < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
+		}
+		if (events == 0) {
+			instaspawn_keepwarm();
+			continue;
 		}
 		if (pfds[0].revents & POLLIN)
 			isp_handle_client(listener, exe, workers);
